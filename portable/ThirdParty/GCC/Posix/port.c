@@ -111,6 +111,19 @@ static BaseType_t xSchedulerEnd = pdFALSE;
 static pthread_t hTimerTickThread;
 static bool xTimerTickThreadShouldRun;
 static uint64_t prvStartTimeNs;
+
+/* Ticks due by the monotonic clock and ticks counted by the tick handler.  Only
+ * their difference matters, so they may wrap. */
+static uint32_t prvTicksDue;
+static uint32_t prvTicksCounted;
+
+/* Most ticks owed at any time.  The rest is dropped, so a process that was
+ * stopped (debugger, SIGSTOP) does not replay the whole stop. */
+#define portMAX_TICK_BACKLOG        ( ( uint32_t ) configTICK_RATE_HZ )
+
+/* Most ticks the handler counts for one signal. */
+#define portMAX_TICKS_PER_SIGNAL    ( 10U )
+
 static pthread_key_t xThreadKey = 0;
 /*-----------------------------------------------------------*/
 
@@ -458,44 +471,57 @@ static void * prvTimerTickHandler( void * arg )
     prvPortSetCurrentThreadName( "Scheduler timer" );
 
     const uint64_t ullTickNs = ( uint64_t ) portTICK_RATE_MICROSECONDS * 1000ULL;
-    uint64_t ullNextNs = prvStartTimeNs;
+    uint64_t ullLastTickNs = prvStartTimeNs;
+    uint32_t ulDue = 0;
 
     while( xTimerTickThreadShouldRun )
     {
-        struct timespec xDelay;
-        uint64_t ullNowNs;
+        uint64_t ullNowNs = prvGetTimeNs();
+        uint64_t ullWakeNs;
+        uint32_t ulBacklog;
 
-        /*
-         * Sleep until an absolute deadline rather than for one period:
-         * a relative sleep adds the latency of every wake-up to every
-         * tick, which made the tick count lose 7-10 % against the wall
-         * clock. A thread far behind (stopped in a debugger) starts
-         * again from now instead of signalling in a burst. The time left
-         * is worked out again before each nanosleep(), as macOS has no
-         * clock_nanosleep().
-         */
-        ullNextNs += ullTickNs;
-        ullNowNs = prvGetTimeNs();
+        /* Ticks fall on absolute times, so a late wake-up is not added to the
+         * length of the tick. */
+        const uint64_t ullNewTicks = ( ullNowNs - ullLastTickNs ) / ullTickNs;
 
-        if( ullNextNs + ullTickNs < ullNowNs )
+        ullLastTickNs += ullNewTicks * ullTickNs;
+        ulBacklog = ulDue - __atomic_load_n( &prvTicksCounted, __ATOMIC_ACQUIRE );
+
+        if( ullNewTicks + ulBacklog > portMAX_TICK_BACKLOG )
         {
-            ullNextNs = ullNowNs;
+            ulDue += portMAX_TICK_BACKLOG - ulBacklog;
+            ulBacklog = portMAX_TICK_BACKLOG;
+        }
+        else
+        {
+            ulDue += ( uint32_t ) ullNewTicks;
+            ulBacklog += ( uint32_t ) ullNewTicks;
         }
 
-        while( ullNowNs < ullNextNs )
+        __atomic_store_n( &prvTicksDue, ulDue, __ATOMIC_RELEASE );
+
+        if( ulBacklog > 0 )
         {
-            xDelay.tv_sec = ( time_t ) ( ( ullNextNs - ullNowNs ) / 1000000000ULL );
-            xDelay.tv_nsec = ( long ) ( ( ullNextNs - ullNowNs ) % 1000000000ULL );
+            /*
+             * signal to the active task to cause tick handling or
+             * preemption (if enabled)
+             */
+            Thread_t * thread = prvGetThreadFromTask( xTaskGetCurrentTaskHandle() );
+            pthread_kill( thread->pthread, SIGALRM );
+        }
+
+        /* When ticks are owed, signal again after a fraction of a tick, so that
+         * the handler can catch up in small steps. */
+        ullWakeNs = ( ulBacklog > 1 ) ? ( ullNowNs + ( ullTickNs / 4 ) ) : ( ullLastTickNs + ullTickNs );
+
+        while( ( ullNowNs = prvGetTimeNs() ) < ullWakeNs )
+        {
+            struct timespec xDelay;
+
+            xDelay.tv_sec = ( time_t ) ( ( ullWakeNs - ullNowNs ) / 1000000000ULL );
+            xDelay.tv_nsec = ( long ) ( ( ullWakeNs - ullNowNs ) % 1000000000ULL );
             ( void ) nanosleep( &xDelay, NULL );
-            ullNowNs = prvGetTimeNs();
         }
-
-        /*
-         * signal to the active task to cause tick handling or
-         * preemption (if enabled)
-         */
-        Thread_t * thread = prvGetThreadFromTask( xTaskGetCurrentTaskHandle() );
-        pthread_kill( thread->pthread, SIGALRM );
     }
 
     return NULL;
@@ -509,8 +535,10 @@ static void * prvTimerTickHandler( void * arg )
 void prvSetupTimerInterrupt( void )
 {
     xTimerTickThreadShouldRun = true;
-    /* before the thread starts, which takes its first deadline from it */
+    /* Before the thread starts, which counts from it. */
     prvStartTimeNs = prvGetTimeNs();
+    prvTicksDue = 0;
+    prvTicksCounted = 0;
     pthread_create( &hTimerTickThread, NULL, prvTimerTickHandler, NULL );
 }
 /*-----------------------------------------------------------*/
@@ -528,7 +556,36 @@ static void vPortSystemTickHandler( int sig )
 
         pxThreadToSuspend = prvGetThreadFromTask( xTaskGetCurrentTaskHandle() );
 
-        if( xTaskIncrementTick() != pdFALSE )
+        BaseType_t xSwitchRequired = pdFALSE;
+        const uint32_t ulCounted = __atomic_load_n( &prvTicksCounted, __ATOMIC_RELAXED );
+
+        /* A repeated signal can arrive after the ticks owed were counted. */
+        const uint32_t ulBacklog = __atomic_load_n( &prvTicksDue, __ATOMIC_ACQUIRE ) - ulCounted;
+
+        if( ulBacklog > 0 )
+        {
+            /* Usually one tick per signal, so that tasks run between the ticks.
+             * More when the backlog grows: a busy host may not run each task
+             * within a tick, and one tick per signal would never catch up. */
+            uint32_t ulTicks = 1U + ( ulBacklog / 8U );
+
+            if( ulTicks > portMAX_TICKS_PER_SIGNAL )
+            {
+                ulTicks = portMAX_TICKS_PER_SIGNAL;
+            }
+
+            __atomic_store_n( &prvTicksCounted, ulCounted + ulTicks, __ATOMIC_RELEASE );
+
+            while( ulTicks-- > 0 )
+            {
+                if( xTaskIncrementTick() != pdFALSE )
+                {
+                    xSwitchRequired = pdTRUE;
+                }
+            }
+        }
+
+        if( xSwitchRequired != pdFALSE )
         {
             /* Select Next Task. */
             vTaskSwitchContext();
